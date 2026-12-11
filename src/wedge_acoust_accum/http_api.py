@@ -15,6 +15,8 @@ ROUTE_TABLE = (
     {"method": "POST", "path": "/api/v1/acoustic/wedges", "summary": "Submit and align acoustic wedge candidate batch"},
     {"method": "GET", "path": "/api/v1/acoustic/state", "summary": "Query active rule, weights, watermark, and digest"},
     {"method": "GET", "path": "/api/v1/acoustic/audit", "summary": "Query commits, quarantined walls, and isolation audit"},
+    {"method": "GET", "path": "/api/v1/acoustic/bands", "summary": "List per-band calibration boards and publish-readiness basis"},
+    {"method": "GET", "path": "/api/v1/acoustic/bands/{band_hz}", "summary": "Publish one band's cutoff calibration and ranking board"},
     {"method": "POST", "path": "/api/v1/acoustic/rollback", "summary": "Register/switch or roll back acoustic rule version"},
 )
 
@@ -47,11 +49,41 @@ class AcousticHttpRouter:
             except ValueError:
                 return int(HTTPStatus.BAD_REQUEST), {"error": "invalid_limit"}
             return int(HTTPStatus.OK), self._coordinator.get_audit_report(limit=limit)
+        if m == "GET" and path == "/api/v1/acoustic/bands":
+            include_draft = query.get("include_draft", ["0"])[0] in ("1", "true", "TRUE", "yes")
+            boards = self._coordinator.list_band_boards(include_draft=include_draft)
+            return int(HTTPStatus.OK), {
+                "active_rule_version": self._coordinator.store.get_active_rule().rule_version,
+                "readiness_policy": self._coordinator.ranker.readiness_policy.to_dict(),
+                "boards": [board.to_dict() for board in boards],
+            }
+        if m == "GET" and path.startswith("/api/v1/acoustic/bands/"):
+            return self._handle_get_band(path, query)
         if m == "POST" and path == "/api/v1/acoustic/wedges":
             return self._handle_post_wedges(body_bytes)
         if m == "POST" and path == "/api/v1/acoustic/rollback":
             return self._handle_post_rollback(body_bytes)
         return int(HTTPStatus.NOT_FOUND), {"error": "not_found", "method": m, "path": path}
+
+    def _handle_get_band(self, path: str, query: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        raw_band = path.rsplit("/", 1)[-1]
+        try:
+            band_hz = float(raw_band)
+        except ValueError:
+            return int(HTTPStatus.BAD_REQUEST), {"error": "invalid_band_hz", "detail": raw_band}
+        include_draft = query.get("include_draft", ["0"])[0] in ("1", "true", "TRUE", "yes")
+        chamber = query.get("chamber_id", [None])[0]
+        board = self._coordinator.get_band_board(
+            band_hz, chamber_id=chamber, include_draft=include_draft
+        )
+        payload = board.to_dict()
+        if not board.readiness.ready and not include_draft:
+            return int(HTTPStatus.CONFLICT), {
+                "error": "band_not_ready",
+                "detail": "band board is held until the readiness policy is satisfied",
+                **payload,
+            }
+        return int(HTTPStatus.OK), payload
 
     def _handle_post_wedges(self, body_bytes: bytes) -> tuple[int, dict[str, Any]]:
         payload, err = self._decode_json(body_bytes)

@@ -11,6 +11,7 @@ from .dto import (
     AcousticRuleVersion,
     BandCommitRecord,
     CommitReceipt,
+    LedgerCommitReceipt,
     OptimisticLockError,
     RollbackReceipt,
     WedgeCheckpointRecord,
@@ -34,6 +35,22 @@ CREATE TABLE IF NOT EXISTS wedge_checkpoints (
     weights_json TEXT NOT NULL, accumulator_digest TEXT NOT NULL, quarantined_walls_json TEXT NOT NULL, created_at REAL NOT NULL,
     FOREIGN KEY (rule_version) REFERENCES acoustic_rules(rule_version)
 );
+CREATE TABLE IF NOT EXISTS band_ledger (
+    ledger_id TEXT NOT NULL, batch_key TEXT NOT NULL, rule_version TEXT NOT NULL,
+    band_hz REAL NOT NULL, chamber_id TEXT NOT NULL, wall_id TEXT NOT NULL, slot_index INTEGER NOT NULL,
+    wedge_id TEXT NOT NULL, wedge_family TEXT NOT NULL, event_ts REAL NOT NULL, sample_weight REAL NOT NULL,
+    impedance_rayl REAL NOT NULL, absorption_alpha REAL NOT NULL, cutoff_hz_measured REAL NOT NULL,
+    cavity_damping REAL NOT NULL, standing_wave_ratio REAL NOT NULL, target_relevance REAL NOT NULL,
+    raw_logit REAL NOT NULL, seq INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE',
+    committed_at REAL NOT NULL,
+    PRIMARY KEY (batch_key, ledger_id),
+    FOREIGN KEY (batch_key) REFERENCES band_commits(batch_key),
+    FOREIGN KEY (rule_version) REFERENCES acoustic_rules(rule_version)
+);
+CREATE INDEX IF NOT EXISTS idx_band_ledger_publish
+    ON band_ledger (rule_version, band_hz, seq);
+CREATE INDEX IF NOT EXISTS idx_band_ledger_batch
+    ON band_ledger (batch_key, seq);
 """
 
 
@@ -160,6 +177,147 @@ class AcousticVersionWalStore:
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    _LEDGER_COLUMNS = (
+        "ledger_id", "batch_key", "rule_version", "band_hz", "chamber_id", "wall_id",
+        "slot_index", "wedge_id", "wedge_family", "event_ts", "sample_weight",
+        "impedance_rayl", "absorption_alpha", "cutoff_hz_measured", "cavity_damping",
+        "standing_wave_ratio", "target_relevance", "raw_logit", "seq", "status",
+    )
+
+    def commit_band_batch(
+        self,
+        batch_key: str,
+        rule_version: str,
+        active_count: int,
+        masked_count: int,
+        watermark_ts: float,
+        accumulator_digest: str,
+        ledger_rows: list[dict[str, object]],
+        payload_meta: dict[str, object] | None = None,
+    ) -> LedgerCommitReceipt:
+        """Atomically record the band commit and append every durable ledger row.
+
+        Idempotent: replaying an already committed batch_key returns the stored receipt
+        without inserting duplicate ledger rows, which makes concurrent duplicate reports safe.
+        """
+        now = time.time()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                ex = self._conn.execute(
+                    "SELECT batch_key, rule_version, status, accumulator_digest FROM band_commits WHERE batch_key = ?",
+                    (batch_key,),
+                ).fetchone()
+                if ex is not None:
+                    self._conn.execute("COMMIT")
+                    existing_rows = self._conn.execute(
+                        "SELECT COUNT(*) AS c FROM band_ledger WHERE batch_key = ?", (batch_key,)
+                    ).fetchone()["c"]
+                    return LedgerCommitReceipt(
+                        ex["batch_key"], ex["rule_version"], True, ex["status"],
+                        ex["accumulator_digest"], int(existing_rows), self.max_ledger_seq(),
+                    )
+                self._conn.execute(
+                    "INSERT INTO band_commits VALUES (?, ?, 'COMMITTED', ?, ?, 0, ?, ?, ?, ?)",
+                    (
+                        batch_key, rule_version, int(active_count), int(masked_count),
+                        float(watermark_ts), accumulator_digest,
+                        json.dumps(payload_meta or {}, sort_keys=True), now,
+                    ),
+                )
+                base_seq = self.max_ledger_seq_locked()
+                for offset, row in enumerate(ledger_rows):
+                    values = {**row, "seq": int(row.get("seq", base_seq + offset + 1)), "status": "ACTIVE"}
+                    self._conn.execute(
+                        "INSERT INTO band_ledger ("
+                        "ledger_id, batch_key, rule_version, band_hz, chamber_id, wall_id, slot_index, "
+                        "wedge_id, wedge_family, event_ts, sample_weight, impedance_rayl, absorption_alpha, "
+                        "cutoff_hz_measured, cavity_damping, standing_wave_ratio, target_relevance, "
+                        "raw_logit, seq, status, committed_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            str(values["ledger_id"]), batch_key, rule_version, float(values["band_hz"]),
+                            str(values["chamber_id"]), str(values["wall_id"]), int(values["slot_index"]),
+                            str(values["wedge_id"]), str(values["wedge_family"]), float(values["event_ts"]),
+                            float(values["sample_weight"]), float(values["impedance_rayl"]),
+                            float(values["absorption_alpha"]), float(values["cutoff_hz_measured"]),
+                            float(values["cavity_damping"]), float(values["standing_wave_ratio"]),
+                            float(values["target_relevance"]), float(values["raw_logit"]),
+                            int(values["seq"]), "ACTIVE", now,
+                        ),
+                    )
+                self._conn.execute("COMMIT")
+                return LedgerCommitReceipt(
+                    batch_key, rule_version, False, "COMMITTED",
+                    accumulator_digest, len(ledger_rows), self.max_ledger_seq_locked(),
+                )
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def mark_ledger_retracted(self, batch_key: str) -> int:
+        """Flip every ledger row of a batch to RETRACTED inside one immediate transaction."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if self._conn.execute("SELECT 1 FROM band_commits WHERE batch_key = ?", (batch_key,)).fetchone() is None:
+                    raise KeyError(f"Unknown batch_key for ledger retraction: {batch_key}")
+                cur = self._conn.execute(
+                    "UPDATE band_ledger SET status = 'RETRACTED' WHERE batch_key = ? AND status = 'ACTIVE'",
+                    (batch_key,),
+                )
+                self._conn.execute("COMMIT")
+                return int(cur.rowcount)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def max_ledger_seq(self) -> int:
+        with self._lock:
+            return self.max_ledger_seq_locked()
+
+    def max_ledger_seq_locked(self) -> int:
+        row = self._conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM band_ledger").fetchone()
+        return int(row["m"])
+
+    def iter_ledger_rows(
+        self,
+        rule_version: str | None = None,
+        band_hz: float | None = None,
+        active_only: bool = True,
+    ) -> list[dict[str, object]]:
+        """Return durable ledger rows in deterministic global commit order (seq, then primary key)."""
+        clauses: list[str] = []
+        params: list[object] = []
+        if rule_version is not None:
+            clauses.append("rule_version = ?")
+            params.append(rule_version)
+        if band_hz is not None:
+            clauses.append("band_hz = ?")
+            params.append(band_hz)
+        if active_only:
+            clauses.append("status = 'ACTIVE'")
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = (
+            "SELECT " + ", ".join(self._LEDGER_COLUMNS) + " FROM band_ledger"
+            + where + " ORDER BY seq ASC, batch_key ASC, ledger_id ASC"
+        )
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [self._row_to_ledger(r) for r in rows]
+
+    def iter_committed_batches(self) -> list[BandCommitRecord]:
+        """All batch commits in deterministic global order for exact process-restart replay."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM band_commits ORDER BY committed_at ASC, batch_key ASC"
+            ).fetchall()
+            return [self._row_to_commit(r) for r in rows]
+
+    @classmethod
+    def _row_to_ledger(cls, row: sqlite3.Row) -> dict[str, object]:
+        return {column: row[column] for column in cls._LEDGER_COLUMNS}
 
     def save_checkpoint(
         self,

@@ -15,16 +15,16 @@ Level 1: impedance_mask_norm <--------+----+    |
               |                                 |
 Level 2: wedge_rank_reducer <-------------------+
               |                                 |
-Level 3: cutoff_score_accum <-------------------+
-              |                                 |
-Level 4: echo_leak_guard <----------------------+
-              |
-Level 5: wedge_replay_bench
-              |
-Top:     coordinator -> http_api / cli -> __main__
+Level 3: cutoff_score_accum <-------------------+   band_calib_rank
+              |                                 |        |
+Level 4: echo_leak_guard <----------------------+--------+
+              |                                          |
+Level 5: wedge_replay_bench                             |
+              |                                          |
+Top:     coordinator -> http_api / cli -> __main__ <----+
 ```
 
-模块间禁止循环引用，跨子包访问仅允许导入各子包公开门面（`__init__.py`、`dto.py`、`facade.py`）。
+模块间禁止循环引用，跨子包访问仅允许导入各子包公开门面（`__init__.py`、`dto.py`、`facade.py`）。`band_calib_rank` 仅依赖 `acoustic_ver_wal` 的规则 DTO 与 `chamber_band_intake` 的台账数据结构，不依赖归约器/梯度器，从而与既有五态等价链路保持独立、可单独验证。
 
 ## 3. 核心数值与状态传播机制
 
@@ -33,6 +33,8 @@ Top:     coordinator -> http_api / cli -> __main__
 3. **五态重排等价与迟到撤回**：`wedge_rank_reducer` 对每个 `(rule_version, band_hz, wedge_family)` 桶维护以全局最小锚点为基准的一阶与二阶移位矩，在 28 位内部精度下执行精确换锚合并与定点摘要输出。逐条、微批、合批、乱序与多壁面分片合并产生一致摘要，并支持对迟到撤回样本执行符号减法还原。
 4. **微批梯度累积与版本隔离**：`cutoff_score_accum` 在微批阶段仅累计未归一的加权梯度和与有效权重和，在优化步执行统一归一化、L2 范数裁剪与指数学习率衰减；当 `acoustic_ver_wal` 发生规则版本切换或回滚时，`coordinator` 立即刷新归约桶并清空待提交梯度缓冲，防止旧版梯度泄漏。
 5. **极端分值稳定归一与离群壁面隔离**：`echo_leak_guard` 基于壁面低频驻波比与吸声系数构建泄漏指数，利用中位数与绝对偏差检测漂移壁面并隔离，同时对活跃候选分数执行最大值平移指数归一，杜绝极端分值引起的溢出或下溢。
+6. **逐频带闭式校准与拆批不变出榜（`band_calib_rank`）**：每条候选在落库的同时折叠为以其自身阻抗为锚点的单条充分统计；任意分片通过「取两锚点较小者 + 精确换基 + 小尺度矩求和」进行结合律合并，因此逐条/微批/合批/乱序/重启得到完全相同的逐 `(rule_version, band_hz)` 加权矩。拟合阶段在 28 位 Decimal 上下文中对标准化特征做带岭正则的闭式加权最小二乘，输出标准化权重、原始权重、截距与截止频校准值；共模阻抗偏移在锚点减法中精确抵消。榜单仅在本频带台账上重算分数并在最终确定性顺序上做最大值平移 softmax，低频候选不会因高低频混报掉出本频带排位。出榜门控（最小样本数、最小权重和、最少独立壁面数）由接口策略对象统一决定，并在 `readiness.reasons` 中给出可审计依据。
+7. **持久化台账与重启重放**：`acoustic_ver_wal` 新增 `band_ledger` 表，候选明细与 `band_commits` 在同一立即事务内原子写入，重复 `batch_key` 幂等跳过。协调器启动时按全局 `seq` 重放全部 `ACTIVE` 台账行重建归约桶、梯度步数与逐频带充分统计，保证并发上报后重启可逐位复现；撤回批次将其台账行置为 `RETRACTED` 并重建频带统计。进程内不保留无界候选明细，峰值内存只随频带数量线性增长。
 
 ## 4. 二期演进预留切点
 

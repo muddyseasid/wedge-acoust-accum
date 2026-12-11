@@ -37,7 +37,8 @@ PYTHONPATH=src python3 -m wedge_acoust_accum.cli serve --host 127.0.0.1 --port 8
 - `wedge_rank_reducer`：基于 24 位高精度十进制定点上下文的多壁面分片归约器，实现逐条/微批/合批/乱序/分片五态等价及迟到频带精确撤回。
 - `cutoff_score_accum`：截止频率适配排序权重的微批梯度累积器，支持 L2 范数限幅、指数学习率衰减与规则版本切换时的陈旧梯度清空隔离。
 - `echo_leak_guard`：低频驻波泄漏与混响异常漂移监测，采用最大值平移指数归一消除极端排序分上下溢，并对离群壁面执行隔离。
-- `acoustic_ver_wal`：基于 SQLite WAL 模式的规则与检查点存储（`acoustic_rules`、`band_commits`、`wedge_checkpoints`），通过 `BEGIN IMMEDIATE` 事务实现乐观锁、幂等重放、撤回与原子回滚。
+- `band_calib_rank`：逐频带截止频校准与出榜器。基于持久化台账的结合律加权充分矩与 28 位 Decimal 闭式岭回归，保证同一组尖劈拆批/乱序/重启后各频带校准值逐位一致；每个频带独立拟合、独立 softmax 排名，高/低频混报互不干扰，共模阻抗偏移（如同加一亿）不改变排位。
+- `acoustic_ver_wal`：基于 SQLite WAL 模式的规则与检查点存储（`acoustic_rules`、`band_commits`、`band_ledger`、`wedge_checkpoints`），通过 `BEGIN IMMEDIATE` 事务实现乐观锁、幂等重放、撤回与原子回滚；`band_ledger` 逐候选台账是重启重放与逐频带校准的事实来源。
 - `wedge_replay_bench`：五态等价对拍验证器、故障回放引擎与 `tracemalloc` 线性内存/吞吐基准工具。
 - 顶层协调与接口：`coordinator.py` 串联上述子包并将当前生效规则版本透传至归一化、归约、梯度累积与回声监测环节；`cli.py` 与 `http_api.py` 提供统一运维入口。
 
@@ -52,6 +53,8 @@ PYTHONPATH=src python3 -m wedge_acoust_accum.cli serve --host 127.0.0.1 --port 8
 | `POST` | `/api/v1/acoustic/wedges` | 提交消声室尖劈候选批并执行幂等对齐与排序 |
 | `GET` | `/api/v1/acoustic/state` | 查询当前规则版本、排序权重、水位线与检查点摘要 |
 | `GET` | `/api/v1/acoustic/audit` | 查询提交记录、隔离壁面与换版清空审计事件 |
+| `GET` | `/api/v1/acoustic/bands` | 列出各频带校准榜单与出榜门控依据 |
+| `GET` | `/api/v1/acoustic/bands/{band_hz}` | 发布单个频带的截止频校准与排名（未达门控返回 `409` 并说明依据，`include_draft=1` 可看草稿） |
 | `POST` | `/api/v1/acoustic/rollback` | 注册/切换或基于乐观锁原子回滚声学规则版本 |
 
 架构文档（`docs/DESIGN.md` 与 `docs/SPEC.md`）已预留二期扩展切点：混合长度动态微批打包对齐、双版本影子灰度与回滚隔离、以及按壁面置信度自适应降权与增量对账快照。

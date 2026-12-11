@@ -60,6 +60,19 @@ class CommitReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class LedgerCommitReceipt:
+    """Atomic outcome of a band commit plus its durable per-candidate ledger rows."""
+
+    batch_key: str
+    rule_version: str
+    already_committed: bool
+    status: str
+    accumulator_digest: str
+    ledger_rows: int
+    next_seq: int
+
+
+@dataclass(frozen=True, slots=True)
 class WedgeCheckpointRecord:
     """Versioned optimizer and reducer checkpoint persisted in SQLite WAL."""
 
